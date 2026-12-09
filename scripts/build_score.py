@@ -750,6 +750,23 @@ _x = open(out_path, encoding="utf-8").read()
 if tempo_text:
     _x = _re.sub(r'<direction>(\s*<direction-type>\s*<words[^>]*>' + _re.escape(tempo_text) + r'</words>)',
                  r'<direction placement="above">\1', _x)
+# Fixed voice numbers per staff (RH 1-2, LH 5-6). music21 numbers voices bar by bar across both staves,
+# so the LH inner voice is "3" in a bar where the RH has two voices and "2" where it has one. A tie
+# across such a bar line then joins different voices, and Verovio pairs it with a later note
+# (seen in The First Noel bar 58→59: a tie drawn across a whole bar, leaving a gap).
+def _fix_voices(meas):
+    order = {}
+    def sub(nm):
+        body = nm.group(0)
+        st = _re.search(r'<staff>(\d+)</staff>', body); vo = _re.search(r'<voice>(\d+)</voice>', body)
+        if not vo: return body
+        staff = int(st.group(1)) if st else 1
+        seen = order.setdefault(staff, [])
+        if vo.group(1) not in seen: seen.append(vo.group(1))
+        new = (staff - 1) * 4 + seen.index(vo.group(1)) + 1
+        return body.replace(vo.group(0), f'<voice>{new}</voice>', 1)
+    return _re.sub(r'<(note|forward)\b.*?</\1>', sub, meas.group(0), flags=_re.S)
+_x = _re.sub(r'<measure\b.*?</measure>', _fix_voices, _x, flags=_re.S)
 open(out_path, "w", encoding="utf-8").write(_x)
 print("bars:", nbars, "wrote", out_path)
 # the notes as notated, mapped back to recording time: verify.py compares them with the audio
