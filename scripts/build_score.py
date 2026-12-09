@@ -657,6 +657,23 @@ for b in range(NB):
         fig = prev
     if fig != prev:
         chords.append((b, fig)); prev = fig
+# chord names set by hand (or by enrich_chords.py): {"bar.beat": "E-13"} replaces / adds the symbol there
+for k_, fig_ in cfg.get("chord_names", {}).items():
+    b_, bt_ = k_.split(".") if "." in k_ else (k_, "1")
+    off_ = (int(b_) - 1) * BPB + float(bt_) - 1
+    off_ = int(off_) if float(off_).is_integer() else off_
+    chords = [(o, f) for o, f in chords if abs(o - off_) > 1e-6] + [(off_, fig_)]
+chords.sort(key=lambda x: x[0])
+# a detected symbol restating a named chord's root within its half bar is redundant: drop it
+if cfg.get("chord_names"):
+    _named = {(int(k.split(".")[0]) - 1) * BPB + float(k.split(".")[1] if "." in k else 1) - 1 for k in cfg["chord_names"]}
+    _keep = []
+    for o, f in chords:
+        prev = _keep[-1] if _keep else None
+        if prev and any(abs(prev[0] - x) < 1e-6 for x in _named) and o - prev[0] < BPB and            f.split("/")[0][:2].rstrip("m7Mdasu+(1234569") == prev[1].split("/")[0][:2].rstrip("m7Mdasu+(1234569"):
+            continue
+        _keep.append((o, f))
+    chords = _keep
 print("chord symbols:", len(chords))
 
 # ------------------------------------------------------------------ assemble as one piano part (2 staves)

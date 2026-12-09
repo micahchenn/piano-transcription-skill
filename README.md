@@ -66,6 +66,7 @@ Without Claude, run the automatic part directly:
 | `engrave.py`, `proof_pages.py` | PDF and page images |
 | `melody_map.py`, `score_bars.py`, `notes_at.py` | readouts for labelling sections and fixing bars |
 | `grade_reference.py`, `grade_chords.py` | grading against a reference edition |
+| `enrich_chords.py` | "richer chords" edition: jazz colour tones inside the voicings, kept playable |
 
 ## Rights
 

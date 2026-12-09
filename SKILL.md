@@ -295,6 +295,28 @@ agreement, notation match %, bars checked, and the short list of bars still mark
 with their times, and `compare.wav` / the bar clips so the user can confirm them. Don't claim 100%:
 say what was verified and what is left to the user's ear.
 
+## Touch-ups: "richer chords" and other edits to the arrangement
+
+When the user asks to change the music itself (not fix the transcription), work in a copy of the
+folder so the faithful transcription stays as it is. Title the edition (subtitle "… · richer-chords
+edition") and change the footer to "… based on the recording by <performer> · for personal use".
+- **Richer chords** (same melody, rhythm and bass; colour tones inside the existing voicings):
+  ```bash
+  $P $K/enrich_chords.py consensus.mid score.musicxml.json piece.json          # --level 1 = subtler
+  $P $K/build_score.py consensus.mid beats.npz score.musicxml piece.json
+  $P $K/enrich_chords.py consensus.mid score.musicxml.json piece.json --prune score.musicxml.timed.mid
+  ```
+  Repeat enrich → build → prune until it prunes 0. Prune removes any added note that leaves a hand
+  with more than 5 notes or a stretch wider than a 10th, and the next run retries it in another
+  octave. maj7→Maj9, m7→m9/m11, 7→9/13 (7♭9 when it resolves to minor), m7♭5→m11♭5. Chord symbols
+  are renamed to match what stayed. The first run saves the transcribed harmony in piece.json
+  (`enrich_base_chords`). Correct a misread chord there before enriching (and with the user's
+  reference edition, use its chords). `chord_names_manual` {"bar.beat": "F7#9"} overrides any name.
+- **Other changes** (fills, a different ending, simpler or fuller voicings): `"edits"` add/remove in
+  piece.json, plus `"chord_names"` for symbols. Keep hands playable (check with score_bars.py).
+- Always proofread the pages and send the playback (`verify.py dl/audio.wav score.musicxml.timed.mid
+  score.musicxml --out review` writes `review/score_audio.wav`) so the user hears it before playing.
+
 ## Credits and rights
 
 Credit the composer when the song isn't traditional (e.g. "Music by Hugh Martin and Ralph Blane"),
