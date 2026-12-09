@@ -314,6 +314,12 @@ edition") and change the footer to "… based on the recording by <performer> ·
   reference edition, use its chords). `chord_names_manual` {"bar.beat": "F7#9"} overrides any name.
 - **Other changes** (fills, a different ending, simpler or fuller voicings): `"edits"` add/remove in
   piece.json, plus `"chord_names"` for symbols. Keep hands playable (check with score_bars.py).
+- **Intro / tag / interlude**: write the new bars in a bars.json and insert them into the built
+  score: `$P $K/insert_bars.py score.musicxml bars.json score_v2.musicxml` (format in the script's
+  docstring). Then engrave score_v2.musicxml. Good intros quote the tune's opening motif over a ii–V
+  turnaround into the first chord. A good tag repeats the last cadence (iii–VI–ii–V) before the final
+  chord. Keep each hand within a 10th and ≤5 notes, and use ♭9/9/13 voicings that match the edition.
+  `$P $K/play_score.py score_v2.musicxml out.wav --bpm 62` plays it at a steady tempo.
 - Always proofread the pages and send the playback (`verify.py dl/audio.wav score.musicxml.timed.mid
   score.musicxml --out review` writes `review/score_audio.wav`) so the user hears it before playing.
 
