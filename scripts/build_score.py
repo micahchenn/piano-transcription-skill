@@ -398,7 +398,7 @@ def to_voices(evs, top=True, max_len=6):
             cur = (lead_p, lead_end, on)
     return v1, v2
 
-def clip(seq, max_len=6):
+def clip(seq, max_len=6, inner=False):
     out = []
     for i, (on, ps, end) in enumerate(seq):
         nxt = seq[i + 1][0] if i + 1 < len(seq) else on + BPB
@@ -407,16 +407,24 @@ def clip(seq, max_len=6):
             d = gap                      # legato / pedalled: hold until the next note
         else:
             den = 3 if (F(on).denominator % 3 == 0 or F(gap).denominator % 3 == 0) else 2
-            d = max(F(1), F(round(min(end - on, gap) * den), den))  # at least a beat, on the grid
+            if den == 2 and F(on).denominator == 4: den = 4   # a note starting on a 16th is measured in 16ths
+            # at least a beat, on the grid; an off-beat note at least to the next beat (not a full beat,
+            # which tied a 16th pickup on 3.75 into the next bar as a dotted 8th: The First Noel bar 9-10)
+            floor_ = F(1) if (F(on) % 1 == 0 or not inner) else F(int(F(on)) + 1) - F(on)
+            d = max(floor_, F(round(min(end - on, gap) * den), den))
             if gap - d < F(1, 2): d = gap
+        # inner voice: don't stretch a note across the bar line when it was let go before it (a pedalled
+        # 16th pickup was tied into the next bar; its voice-2 rests are hidden, so stopping costs nothing)
+        bar_end = (F(on) // BPB + 1) * BPB
+        if inner and on + d > bar_end and end <= bar_end + F(1, 4): d = bar_end - on
         d = min(d, max_len)
         out.append((on, sorted(set(ps)), d))
     return out
 
 rh1, rh2 = to_voices(RH, top=True)
-rh1, rh2 = clip(rh1), clip(rh2)
+rh1, rh2 = clip(rh1), clip(rh2, inner=True)
 lh1, lh2 = to_voices(LH, top=False)          # held bass = voice 1, notes moving above it = voice 2
-lh1, lh2 = clip(lh1), clip(lh2)
+lh1, lh2 = clip(lh1), clip(lh2, inner=True)
 print("RH voice2 events:", len(rh2), "LH voice2 events:", len(lh2))
 
 # ------------------------------------------------------------------ keys
