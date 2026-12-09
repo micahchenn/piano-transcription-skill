@@ -1,0 +1,756 @@
+"""Verified note MIDI + Beat This! beats/downbeats -> engraved-ready piano MusicXML.
+
+Usage: python build_score.py <notes.mid> <beats.npz> <out.musicxml> <piece.json>
+
+piece.json (every field optional):
+  {"title": "...", "beats_per_bar": 3,            # default: most common bar length from the downbeats
+   "keys": [[1, "D"], [79, "E"]],                  # bar -> key (music21 names, lowercase = minor); default: auto
+   "tempo_text": "Gently", "tempo_bpm": 68,        # default bpm: from the beat tracker
+   "sections": {"1": "Intro", "13": "Verse 1"},    # bar -> rehearsal mark
+   "meter": "6/8",                                 # x/4 or compound 6/8, 9/8, 12/8 (beats = dotted quarters)
+   "beat_ql": 2,                                   # tracker beat = half note (fast 4/4, 2/2); default 1 (1.5 compound)
+   "triplets": "auto",                             # auto (per beat) | off | all (swing / triplet feel)
+   "edits": {"remove": [[61.42, "F#4"]],           # proofreading fixes, by recording time (s) + pitch
+             "add": [[61.40, 61.90, "G4"]]},
+   "hand_split": {"12-14": "C4"}}                  # force LH < pitch <= RH in these bars
+Writes <out.musicxml>, <out.musicxml>.json (chords, keys, bar start times, uncertain bars) and
+<out.musicxml>.timed.mid (the notated notes mapped back to recording time, for verify.py).
+"""
+import sys, copy
+from fractions import Fraction as F
+from math import floor, ceil
+import numpy as np, pretty_midi
+from music21 import (stream, note, chord, meter, key, clef, metadata, layout, duration, harmony, expressions, tempo as m21tempo, bar, tie)
+import json
+
+mid_path, beats_path, out_path, cfg_path = sys.argv[1:5]
+cfg = json.load(open(cfg_path, encoding="utf-8")) if cfg_path != "-" else {}
+title = cfg.get("title", "")
+
+pm = pretty_midi.PrettyMIDI(mid_path)
+notes = sorted([n for inst in pm.instruments for n in inst.notes], key=lambda n: (n.start, n.pitch))
+notes = [n for n in notes if n.velocity >= 15 and n.end - n.start > 0.03]
+# proofreading edits (times in seconds of the recording, as verify.py reports them)
+_ed = cfg.get("edits", {}); _nrm = 0
+for t_, nm in _ed.get("remove", []):
+    p_ = pretty_midi.note_name_to_number(nm); before = len(notes)
+    notes = [n for n in notes if not (n.pitch == p_ and abs(n.start - t_) < 0.08)]
+    _nrm += before - len(notes)
+    if before == len(notes): print(f"WARNING edit remove {nm} @ {t_}s matched no note")
+for s_, e_, nm in _ed.get("add", []):
+    notes.append(pretty_midi.Note(80, pretty_midi.note_name_to_number(nm), float(s_), float(e_)))
+notes.sort(key=lambda n: (n.start, n.pitch))
+print("notes:", len(notes), f"(edits: -{_nrm} +{len(_ed.get('add', []))})" if _ed else "")
+
+bz = np.load(beats_path); B = bz["beats"]; DB = bz["downbeats"]
+COMPOUND = False
+if cfg.get("meter"):
+    _num, _den = map(int, str(cfg["meter"]).split("/"))
+    COMPOUND = _den == 8 and _num % 3 == 0 and _num >= 6
+    cfg["beats_per_bar"] = _num // 3 if COMPOUND else _num
+S = F(3, 2) if COMPOUND else F(1)          # quarterLength of one tracker beat
+if cfg.get("beat_ql"):                     # the tracker's beat is e.g. a half note (2): fast 4/4, cut time
+    S = F(cfg["beat_ql"]).limit_denominator(4)
+    if cfg.get("meter"):
+        cfg["beats_per_bar"] = int(F(_num * 4, _den) / S)
+TS_STR = cfg.get("meter") or None
+TRIP = "all" if COMPOUND else cfg.get("triplets", "auto")
+if cfg.get("beats_per_bar"):
+    BPB = int(cfg["beats_per_bar"])
+else:
+    per = [int(np.sum((B >= a - 0.05) & (B < b - 0.05))) for a, b in zip(DB[:-1], DB[1:])]
+    per = [x for x in per if 2 <= x <= 6]
+    BPB = max(set(per), key=per.count) if per else 4
+    # A tracker that marks every other beat as a downbeat suggests 2/4, but slow 2/4 is rare in
+    # published music: at 80 bpm or slower a 2-beat bar is under ~1.5 s, so it's 4/4 (ballads, hymns).
+    _beat = float(np.median(np.diff(B)))
+    if BPB == 2 and _beat >= 0.75:
+        BPB = 4; print("slow tempo: 4/4, not 2/4")
+print("beats per bar:", BPB)
+
+# ------------------------------------------------------------------ metrical alignment
+# Viterbi over tracker beats: state = bar phase (0..2); each tracker interval spans k beats.
+# The tracker sometimes counts twice as fast for a passage (quarters instead of half notes): drop its
+# in-between beats (closer than 3/4 of the piece's beat to the last kept one), never a downbeat.
+_G0 = float(np.median(np.diff(B)))
+_kept = [B[0]]
+for t_ in B[1:]:
+    if t_ - _kept[-1] >= 0.75 * _G0 or (len(DB) and np.min(np.abs(DB - t_)) < 0.06):
+        _kept.append(t_)
+if len(_kept) < len(B): print("double-time beats dropped:", len(B) - len(_kept))
+B = np.array(_kept)
+N = len(B)
+dts = np.diff(B)
+# local beat period, folded to the piece's median beat: when the tracker slips into counting every
+# other beat (or half beats) for a while, the period must not follow it, or whole bars get lost
+G = float(np.median(dts))
+fold = dts / np.maximum(1, np.round(dts / G))
+fold = np.where(dts < 0.7 * G, dts * np.maximum(1, np.round(G / np.maximum(dts, 1e-3))), fold)
+def local_period(i):
+    return np.median(fold[max(0, i - 8): i + 8])
+P = np.array([local_period(i) for i in range(N - 1)])
+
+bass_w = np.zeros(N)
+for n in notes:
+    i = int(np.argmin(np.abs(B - n.start)))
+    if abs(B[i] - n.start) < 0.12 and n.pitch < 55:
+        bass_w[i] += min(n.end - n.start, 2.0) * n.velocity / 127
+bass_w = bass_w / (np.convolve(bass_w, np.ones(12) / 12, "same") + 1e-6)
+db_ev = np.array([np.exp(-np.min((DB - t) ** 2) / (2 * 0.06 ** 2)) for t in B])
+
+def emit(i, ph):
+    e = 2.5 * db_ev[i] + 0.6 * min(bass_w[i], 3)
+    return e if ph == 0 else -1.0 * db_ev[i]
+
+ON_T = np.array(sorted({round(n.start, 3) for n in notes}))
+K = list(range(0, 2 * BPB + 1))     # the tracker can skip a whole held bar (or two) at once
+def trans(i, k):
+    r = dts[i] / P[i]
+    if k == 0:
+        return (-6.0 if r < 0.7 else -50.0) - (6.0 if not cfg.get("irregular_bars") and i < N - 1 - 2 * BPB else 0)
+    # Published music almost never changes bar length mid-piece, but a beat tracker drifting half a
+    # bar out of phase for a dozen bars is common (it did for a jazz ballad, checked against the
+    # publisher's score). So an interval notated as more or fewer beats than elapsed, which shifts the
+    # bar phase, is very costly: the one phase most of the evidence supports wins for the whole piece.
+    # "irregular_bars": true allows real 2/4 bars. The last two bars are exempt, since a final
+    # ritardando or fermata stretches beats beyond recognition. The starting phase is free (pickups).
+    strict = not cfg.get("irregular_bars") and i < N - 1 - 2 * BPB
+    # (a slowing beat, k < r, is a ritardando: only penalised where the phase must hold)
+    if strict: jump = 30.0 if abs(r - k) > 0.5 else 0.0
+    else:
+        jump = 6.0 if k >= 2 and r < k - 0.5 else 0.0
+        # closing bars: a long held chord is a fermata / final ritardando, not silent beats. Each beat
+        # invented where nothing is played costs, so 3.5 s of held chord stays one slow beat.
+        if k >= 2 and not cfg.get("irregular_bars"):
+            seg = dts[i] / k
+            for j in range(1, k):
+                tl = B[i] + j * seg
+                if not len(ON_T) or np.min(np.abs(ON_T - tl)) > 0.15 * seg: jump += 2.0
+    return -3.0 * (np.log(r / k)) ** 2 - (0 if k == 1 else 1.0) - jump
+
+score = np.full((N, BPB), -1e18); back = np.zeros((N, BPB, 2), int)
+for ph in range(BPB): score[0, ph] = emit(0, ph)
+for i in range(1, N):
+    for ph in range(BPB):
+        best = (-1e18, 0, 0)
+        for k in K:
+            q = (ph - k) % BPB
+            v = score[i - 1, q] + trans(i - 1, k)
+            if v > best[0]: best = (v, q, k)
+        score[i, ph] = best[0] + emit(i, ph); back[i, ph] = best[1:]
+ph = int(score[-1].argmax()); ks = []
+for i in range(N - 1, 0, -1):
+    q, k = back[i, ph]; ks.append(k); ph = q
+ks = ks[::-1]
+M = np.concatenate([[ph], ph + np.cumsum(ks)]).astype(float)
+print("beat-gap fills:", sum(k > 1 for k in ks), "merged beats:", sum(k == 0 for k in ks))
+import os as _os
+if _os.environ.get("BS_DEBUG"):
+    for i_, k_ in enumerate(ks):
+        r_ = dts[i_] / P[i_]
+        if abs(r_ - k_) > 0.4 or i_ >= len(ks) - 10: print(f"  interval {i_} at {B[i_]:.2f}s: {dts[i_]:.2f}s = {r_:.2f} beats, notated {k_}")
+# keep strictly increasing for interpolation (merged beats share a position)
+keep = np.concatenate([[True], np.diff(M) > 0])
+Bt, Mt = list(B[keep]), list(M[keep])
+# beats the tracker skipped: place each on the nearest played onset (if one is close), not on a straight line
+ost = np.array(sorted({round(n.start, 3) for n in notes}))
+fill_t, fill_m, unfilled = [], [], []
+for t_a, t_b, m_a, m_b in zip(Bt[:-1], Bt[1:], Mt[:-1], Mt[1:]):
+    k_ = int(round(m_b - m_a))
+    for j_ in range(1, k_):
+        t_lin = t_a + (t_b - t_a) * j_ / k_
+        near_ = ost[np.abs(ost - t_lin) < 0.15 * (t_b - t_a) / k_] if len(ost) else []
+        fill_t.append(float(near_[np.argmin(np.abs(near_ - t_lin))]) if len(near_) else t_lin); fill_m.append(m_a + j_)
+        if not len(near_): unfilled.append(m_a + j_)          # nothing played there: a real gap (fermata)
+order_ = np.argsort(np.array(Mt + fill_m))
+Bt, Mt = np.array(Bt + fill_t)[order_], np.array(Mt + fill_m, float)[order_]
+ok_ = np.concatenate([[True], np.diff(Bt) > 0]); Bt, Mt = Bt[ok_], Mt[ok_]
+p0, p1 = float(np.median(fold[:8])), float(np.median(fold[-8:]))
+def to_q(t):
+    if t < Bt[0]: return Mt[0] - (Bt[0] - t) / p0
+    if t > Bt[-1]: return Mt[-1] + (t - Bt[-1]) / p1
+    return float(np.interp(t, Bt, Mt))
+
+def to_t(q):
+    """inverse of to_q: beat position -> seconds in the recording"""
+    q = float(q)
+    if q < Mt[0]: return Bt[0] - (Mt[0] - q) * p0
+    if q > Mt[-1]: return Bt[-1] + (q - Mt[-1]) * p1
+    return float(np.interp(q, Mt, Bt))
+
+# ------------------------------------------------------------------ onset groups (rolled chords merged)
+groups = []
+for n in notes:
+    if groups and n.start - groups[-1]["t"] < 0.07:
+        groups[-1]["notes"].append(n)
+    else:
+        groups.append({"t": n.start, "notes": [n]})
+
+# ---- rhythm grid per beat: straight (8ths, 16ths if clearly) or triplet (8th-triplets; 16th-sextuplets in compound)
+def beat_of(q): return floor(q + 0.1)          # an onset slightly early belongs to the next beat
+gq = [to_q(g["t"]) for g in groups]
+offb = {}
+for q in gq:
+    f = q - beat_of(q)
+    if min(abs(f), abs(f - 1)) > 0.1: offb.setdefault(beat_of(q), []).append(f)
+def err(f, den): return abs(f - round(f * den) / den)
+TRIPB = set()
+if TRIP == "all":
+    TRIPB = None                                     # every beat
+elif TRIP == "auto":
+    for b, fs in offb.items():
+        et = np.mean([err(f, 3) for f in fs]); eb = np.mean([err(f, 4) for f in fs])
+        worst = max(err(f, 3) for f in fs)
+        if (len(fs) >= 2 and worst < 0.09 and et < eb - 0.025) or (len(fs) == 1 and et < 0.035 and eb > 0.06):
+            TRIPB.add(b)
+    # a lone ambiguous offbeat between triplet beats follows its neighbours
+    for b, fs in offb.items():
+        if b not in TRIPB and (b - 1 in TRIPB or b + 1 in TRIPB) and \
+           all(err(f, 3) <= err(f, 4) + 0.01 and err(f, 3) < 0.09 for f in fs):
+            TRIPB.add(b)
+def is_trip(b): return TRIPB is None or b in TRIPB
+def snap(q):
+    if is_trip(beat_of(q)):
+        q3 = F(round(q * 3), 3)
+        return q3 if (abs(q - q3) < 0.12 or not COMPOUND) else F(round(q * 6), 6)
+    q8 = F(round(q * 2), 2)
+    return q8 if abs(q - q8) < 0.13 else F(round(q * 4), 4)
+print("triplet beats:", "all" if TRIPB is None else len(TRIPB))
+
+# a beat holding exactly 4 (straight) or 3 (triplet) roughly even attacks starting on the beat is
+# even subdivisions, however much the tempo stretches inside it (ritardando, rubato)
+even = {}
+_byb = {}
+for gi_, q in enumerate(gq): _byb.setdefault(beat_of(q), []).append(gi_)
+for b_, idx in _byb.items():
+    n_ = 3 if is_trip(b_) else 4
+    if len(idx) != n_: continue
+    qs = [gq[i] for i in idx]
+    if abs(qs[0] - b_) > 0.12 or qs[-1] - b_ > 0.95: continue
+    gaps = np.diff(qs + [b_ + 1])
+    if np.std(gaps) / np.mean(gaps) < 0.4:
+        for k_, i in enumerate(idx): even[i] = b_ + F(k_, n_)
+print("even-subdivision beats:", len(even) // 4 if even else 0)
+ev = []  # (onset_q, end_q, pitch)
+for gi_, (g, qg) in enumerate(zip(groups, gq)):
+    on = even.get(gi_, snap(qg)); trip = is_trip(beat_of(qg)); unit = F(1, 3) if trip else F(1, 4)
+    for n in g["notes"]:
+        # minimum length: one grid step (an 8th for straight notes held > 0.2 s)
+        ev.append([on, max(snap(to_q(n.end)), on + (2 * unit if n.end - n.start > 0.2 and not trip else unit)), n.pitch])
+first_bar = floor(min(e[0] for e in ev) / BPB) * BPB
+for e in ev: e[0] -= first_bar; e[1] -= first_bar
+# regroup by quantized onset
+byon = {}
+for on, off, p in ev:
+    d = byon.setdefault(on, {})
+    d[p] = max(d.get(p, 0), off)
+ons = sorted(byon)
+
+# ------------------------------------------------------------------ hand assignment (Viterbi over split points)
+def span_cost(ps):
+    if len(ps) <= 1: return 0.0
+    s = ps[-1] - ps[0]
+    c = 0.0 if s <= 12 else (3.0 * (s - 12) if s <= 15 else 40.0 + 10 * (s - 15))
+    if len(ps) > 5: c += 100
+    return c
+def zone_cost(lh, rh):
+    c = 0.0
+    c += sum(max(0, p - 64) * 0.4 for p in lh)   # LH above E4 is unusual
+    c += sum(max(0, 57 - p) * 0.4 for p in rh)   # RH below A3 is unusual
+    return c
+
+INF = 1e18
+FORCED = {}   # bar -> split pitch (notes below go to LH)
+for rng, nm in cfg.get("hand_split", {}).items():
+    a_, _, z_ = str(rng).partition("-")
+    for b_ in range(int(a_), int(z_ or a_) + 1): FORCED[b_] = pretty_midi.note_name_to_number(nm)
+# a note held for a beat or more while at least two faster notes are played above it is a held lower
+# voice (the left hand holding while the right plays figuration): costs extra in the RH
+_ons_arr = list(ons)
+held_low = {}
+for gi_, on_ in enumerate(_ons_arr):
+    for p_ in byon[on_]:
+        end_ = byon[on_][p_]
+        if end_ - on_ < 1: continue
+        later = [o2 for o2 in _ons_arr[gi_ + 1:gi_ + 12] if o2 < end_ - F(1, 8)]
+        if len(later) >= 2 and all(min(byon[o2]) > p_ for o2 in later):
+            held_low.setdefault(gi_, set()).add(p_)
+print("held lower-voice notes:", sum(len(v) for v in held_low.values()))
+prev = None  # states: (cost, LH window, RH window, back index, split, hands used, RH held note)
+hist = []
+for gi, on in enumerate(ons):
+    ps = sorted(byon[on])
+    dt = float(on - ons[gi - 1]) if gi else 4.0
+    agility = 1.0 / max(dt, 0.25) ** 0.5
+    fs_ = FORCED.get(int(on // BPB) + 1)
+    states = []
+    for s in range(len(ps) + 1):
+        lh, rh = ps[:s], ps[s:]
+        local = span_cost(lh) + span_cost(rh) + zone_cost(lh, rh)
+        if fs_ is not None and s != sum(p < fs_ for p in ps): local += 1e6
+        if not rh and len(ps) >= 2 and ps[-1] >= 67: local += 8  # high top note: melody belongs to RH
+        local += 2.0 * sum(1 for p in rh if p in held_low.get(gi, ()))
+        # each hand's position = (lowest, highest) note it is playing: a hand reaching outside the
+        # range it was just playing in costs more than one staying inside it
+        lpos = (lh[0], lh[-1]) if lh else None; rpos = (rh[0], rh[-1]) if rh else None
+        if prev is None:
+            states.append((local, lpos or (48, 48), rpos or (72, 72), -1, s, (bool(lh), bool(rh)),
+                           (rh[0], max(byon[on][p] for p in rh)) if rh else (0, -1)))
+            continue
+        best = (INF,)
+        for j, (pc, pl, pr, _, _, plast, phold) in enumerate(prev):
+            c = pc + local
+            # the RH is still holding a (melody) note: a lone new note below it goes to the free LH
+            if rh and not lh and phold[1] > on + F(1, 4) and rh[-1] < phold[0]: c += 1.5
+            # a run of single notes stays in the hand that is playing it
+            if len(ps) == 1 and dt < 1 and plast != (bool(lh), bool(rh)) and plast in ((True, False), (False, True)):
+                c += 0.8 * agility
+            # each note prefers the hand that just played nearest to it (arpeggios stay in one hand)
+            c += 0.2 * agility * (sum(max(0, pl[0] - p, p - pl[1]) for p in lh) +
+                                  sum(max(0, pr[0] - p, p - pr[1]) for p in rh))
+            # a hand covers ~an octave without moving: its window grows with the notes it plays while
+            # the window stays within 12 semitones; beyond that the hand relocates (and that costs)
+            def frame(pos, w):
+                u = (min(pos[0], w[0]), max(pos[1], w[1]))
+                if u[1] - u[0] <= 12: return u, 0.0
+                return pos, (abs(pos[0] - w[0]) + abs(pos[1] - w[1])) / 2
+            nl, nr = pl, pr
+            if lh:
+                nl, mv = frame(lpos, pl)
+                c += 0.25 * agility * mv + (6 if sum(lpos) / 2 - sum(pl) / 2 > 9 and dt < 1 else 0)
+            if rh:
+                nr, mv = frame(rpos, pr)
+                c += 0.25 * agility * mv + (6 if sum(pr) / 2 - sum(rpos) / 2 > 9 and dt < 1 else 0)
+            # hands must not cross
+            if lh and not rh and lh[-1] > pr[0] + 2: c += 10
+            if rh and not lh and rh[0] < pl[1] - 2: c += 10
+            if c < best[0]:
+                best = (c, nl, nr, j, s, (bool(lh), bool(rh)),
+                        (rh[0], max(byon[on][p] for p in rh)) if rh else phold)
+        states.append(best)
+    hist.append(states); prev = states
+j = int(np.argmin([s[0] for s in prev])); split = [0] * len(ons)
+for gi in range(len(ons) - 1, -1, -1):
+    st = hist[gi][j]; split[gi] = st[4]; j = st[3]
+
+RH, LH = [], []  # (on, off, pitch)
+for gi, on in enumerate(ons):
+    ps = sorted(byon[on]); s = split[gi]
+    for p in ps[:s]: LH.append((on, byon[on][p], p))
+    for p in ps[s:]: RH.append((on, byon[on][p], p))
+# accompaniment notes struck a 16th before a beat are early attacks of that beat -- but only when
+# the music around them is not moving in 16ths (then they are real notes: Bach, Alberti bass, runs)
+ALL_ON = set(byon)
+def unanticipate(evs, keep_top=False):
+    tops = {}
+    for on, off, p in evs: tops[on] = max(tops.get(on, 0), p)
+    mine = {on for on, _, _ in evs}
+    out, moved = [], 0
+    for on, off, p in evs:
+        b = on - F(3, 4)
+        sixteenths = (b + F(1, 4)) in ALL_ON or (b + F(1, 2)) in mine or (b - F(1, 4)) in ALL_ON
+        if on % 1 == F(3, 4) and not sixteenths and (on + F(1, 4)) in ALL_ON and not (keep_top and p == tops[on]):
+            on = on + F(1, 4); off = max(off, on + F(1, 4)); moved += 1
+        out.append((on, off, p))
+    return out, moved
+LH, m1 = unanticipate(LH)
+RH, m2 = unanticipate(RH, keep_top=True)
+print("RH notes", len(RH), "LH notes", len(LH), "anticipations moved:", m1 + m2)
+
+# ------------------------------------------------------------------ voices
+def to_voices(evs, top=True, max_len=6):
+    """voice 1 = melody line (top for RH / bottom for LH) with chord-mates; voice 2 = moving inner notes."""
+    g = {}
+    for on, off, p in evs: g.setdefault(on, []).append((p, off))
+    o = sorted(g)
+    v1, v2 = [], []
+    cur = None  # (pitch, end, onset) of the sustained voice-1 lead note
+    for on in o:
+        items = sorted(g[on], reverse=top)
+        lead_p, lead_end = items[0]
+        # a second voice only under/over a note really held (a beat or more), not finger-legato overlap
+        inner = cur is not None and cur[1] - cur[2] >= 1 and on < cur[1] - 0.24 and (
+            (top and lead_p < cur[0]) or (not top and lead_p > cur[0]))
+        if inner:
+            v2.append((on, [p for p, _ in items], max(e for _, e in items)))
+        else:
+            same = [p for p, e in items if abs(e - lead_end) <= 0.5]
+            rest = [p for p, e in items if abs(e - lead_end) > 0.5]
+            v1.append((on, same, lead_end))
+            if rest: v2.append((on, rest, max(e for p, e in items if p in rest)))
+            cur = (lead_p, lead_end, on)
+    return v1, v2
+
+def clip(seq, max_len=6):
+    out = []
+    for i, (on, ps, end) in enumerate(seq):
+        nxt = seq[i + 1][0] if i + 1 < len(seq) else on + BPB
+        gap = nxt - on
+        if gap <= 1 or end >= nxt - F(3, 4):
+            d = gap                      # legato / pedalled: hold until the next note
+        else:
+            den = 3 if (F(on).denominator % 3 == 0 or F(gap).denominator % 3 == 0) else 2
+            d = max(F(1), F(round(min(end - on, gap) * den), den))  # at least a beat, on the grid
+            if gap - d < F(1, 2): d = gap
+        d = min(d, max_len)
+        out.append((on, sorted(set(ps)), d))
+    return out
+
+rh1, rh2 = to_voices(RH, top=True)
+rh1, rh2 = clip(rh1), clip(rh2)
+lh1, lh2 = to_voices(LH, top=False)          # held bass = voice 1, notes moving above it = voice 2
+lh1, lh2 = clip(lh1), clip(lh2)
+print("RH voice2 events:", len(rh2), "LH voice2 events:", len(lh2))
+
+# ------------------------------------------------------------------ keys
+def auto_keys():
+    """Key per 8-bar window (step 4 bars), smoothed; a change must hold for 2+ windows."""
+    from music21 import analysis
+    gl = sorted(ev); end = gl[-1][0]; wins = []
+    for b0 in range(0, int(end // BPB) + 1, 4):
+        st = stream.Stream()
+        for on, off, p in gl:
+            if b0 * BPB <= on < (b0 + 8) * BPB:
+                n_ = note.Note(p); n_.quarterLength = max(0.25, min(off - on, 4)); st.insert(on, n_)
+        if len(st.notes) >= 12: wins.append((b0, st.analyze("key")))
+    if not wins: return [(1, key.Key("C"))]
+    out = [(1, wins[0][1])]
+    for i in range(1, len(wins) - 1):
+        k_ = wins[i][1]
+        if k_.tonicPitchNameWithCase != out[-1][1].tonicPitchNameWithCase and \
+           wins[i + 1][1].tonicPitchNameWithCase == k_.tonicPitchNameWithCase:
+            # place the change at the first bar of the window that uses the new key's accidentals
+            sig = set(p_.pitchClass for p_ in k_.pitches) - set(p_.pitchClass for p_ in out[-1][1].pitches)
+            bar_ = wins[i][0] + 1
+            for on, _, p in gl:
+                if on >= wins[i][0] * BPB - 4 * BPB and p % 12 in sig:
+                    bar_ = int(on // BPB) + 1; break
+            # relative keys (Ab major / F minor) share a signature: nothing to print, keep the first
+            if bar_ > out[-1][0] and k_.sharps != out[-1][1].sharps: out.append((bar_, k_))
+    return out
+if cfg.get("keys"):
+    KEYS = [(int(b_), key.Key(k_)) for b_, k_ in cfg["keys"]]
+else:
+    KEYS = auto_keys()
+print("keys:", [(b_, k_.name) for b_, k_ in KEYS])
+def key_at_q(q):
+    k_ = KEYS[0][1]
+    for b_, kk in KEYS:
+        if q >= (b_ - 1) * BPB: k_ = kk
+    return k_
+
+# ------------------------------------------------------------------ build music21
+def mk(ps, d):
+    el = note.Note(ps[0]) if len(ps) == 1 else chord.Chord(ps)
+    el.duration = duration.Duration(d)
+    for pt in el.pitches:
+        if pt.accidental is not None and pt.accidental.alter == 0: pt.accidental = None
+    return el
+
+total = max([on + d for on, _, d in rh1 + rh2 + lh1 + lh2])
+nbars = ceil(total / BPB)
+def plain(d):
+    """one printable note value: plain or dotted, or a single triplet value"""
+    du = duration.Duration(d)
+    if du.type in ("complex", "inexpressible", "zero"): return False
+    return all(t.numberNotesActual == 3 and t.numberNotesNormal == 2 for t in du.tuplets) and len(du.tuplets) <= 1
+
+def pieces(on, d):
+    """(start, length) in beats. A value no single note can show (8th + triplet 8th, crossing into a
+    triplet beat) is split at beat boundaries and tied, as engravers do, instead of a nested tuplet."""
+    if plain(d * S): return [(on, d)]
+    out, a, end = [], on, on + d
+    while a < end:
+        b = min(end, F(floor(a)) + 1)
+        out.append((a, b - a)); a = b
+    return out
+
+def flat_part(seq):
+    p = stream.Part()
+    for on, ps, d in seq:
+        parts_ = pieces(F(on), F(d))
+        for j, (a, l) in enumerate(parts_):
+            el = mk(ps, l * S)
+            if len(parts_) > 1: el.tie = tie.Tie("start" if j == 0 else "stop" if j == len(parts_) - 1 else "continue")
+            p.insert(a * S, el)
+    # rests: fill gaps beat by beat, so a rest never needs an odd value either
+    ends = sorted((F(on), F(on) + F(d)) for on, ps, d in seq)
+    cur = F(0)
+    for a, b in ends + [(F(nbars * BPB), F(nbars * BPB))]:
+        if a > cur:
+            for ra, rl in pieces(cur, a - cur) if not plain((a - cur) * S) else [(cur, a - cur)]:
+                # within one beat a gap can still be odd (e.g. 1/3 + 1/4): leave those to music21
+                p.insert(ra * S, note.Rest(quarterLength=rl * S))
+        cur = max(cur, b)
+    p.insert(0, meter.TimeSignature(TS_STR or (f"{BPB * 3}/8" if COMPOUND else f"{BPB}/4")))
+    for b_, k_ in KEYS: p.insert((b_ - 1) * BPB * S, copy.deepcopy(k_))
+    p.makeRests(fillGaps=True, inPlace=True, refStreamOrTimeRange=(0, nbars * BPB * S))
+    m = p.makeMeasures(); m.makeTies(inPlace=True)
+    return m
+
+def respell(prt):
+    for el in prt.recurse().notes:
+        ks = el.getContextByClass(key.Key)
+        names = [x.name for x in ks.pitches]
+        for pt in el.pitches:
+            if pt.accidental is not None and pt.accidental.alter != 0 and pt.name not in names:
+                alt = pt.getEnharmonic()
+                if alt.name in names: pt.getEnharmonic(inPlace=True)
+
+def combine(m1, m2, cl, stem1, stem2):
+    part = stream.PartStaff()
+    ms1 = list(m1.getElementsByClass("Measure")); ms2 = list(m2.getElementsByClass("Measure")) if m2 else []
+    for i, a in enumerate(ms1):
+        b = ms2[i] if i < len(ms2) else None
+        meas = stream.Measure(number=i + 1)
+        for el in a.getElementsByClass(["TimeSignature", "KeySignature"]):
+            meas.insert(0, copy.deepcopy(el))
+        if i == 0: meas.insert(0, cl)
+        if b is not None and any(True for _ in b.notes):
+            v1, v2 = stream.Voice(id="1"), stream.Voice(id="2")
+            for el in a.notesAndRests:
+                e = copy.deepcopy(el)
+                if not e.isRest: e.stemDirection = stem1
+                v1.insert(el.offset, e)
+            for el in b.notesAndRests:
+                e = copy.deepcopy(el)
+                if e.isRest: e.style.hideObjectOnPrint = True
+                else: e.stemDirection = stem2
+                v2.insert(el.offset, e)
+            meas.insert(0, v1); meas.insert(0, v2)
+        else:
+            for el in a.notesAndRests: meas.insert(el.offset, copy.deepcopy(el))
+        part.append(meas)
+    respell(part)
+    part.makeAccidentals(inPlace=True, overrideStatus=True, cautionaryNotImmediateRepeat=False)
+    # every triplet group needs its bracket marked (music21 only marks some), or the "3" isn't printed
+    from music21.stream import makeNotation as _mn
+    for meas in part.getElementsByClass("Measure"):
+        for cont in [meas] + list(meas.getElementsByClass(stream.Voice)):
+            if any(n_.duration.tuplets for n_ in cont.notesAndRests):
+                for n_ in cont.notesAndRests:
+                    for t_ in n_.duration.tuplets: t_.type = None
+                _mn.makeTupletBrackets(cont, inPlace=True)
+    return part
+
+# ------------------------------------------------------------------ chord symbols
+allev = [(on, off, p) for on, off, p in RH + LH]
+NB = nbars * BPB
+SHARP_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'B-', 'B']
+FLAT_NAMES = ['C', 'D-', 'D', 'E-', 'E', 'F', 'G-', 'G', 'A-', 'A', 'B-', 'B']
+def names_at(q): return FLAT_NAMES if key_at_q(q).sharps < 0 else SHARP_NAMES
+TYPES = {'': (0, 4, 7), 'm': (0, 3, 7), '7': (0, 4, 7, 10), 'maj7': (0, 4, 7, 11), 'm7': (0, 3, 7, 10),
+         'sus4': (0, 5, 7), 'sus2': (0, 2, 7), 'add9': (0, 2, 4, 7), 'dim': (0, 3, 6),
+         'm7b5': (0, 3, 6, 10), 'dim7': (0, 3, 6, 9), '+': (0, 4, 8), '7sus4': (0, 5, 7, 10)}
+CPLX = {'': 0, 'm': 0, '7': .08, 'maj7': .12, 'm7': .08, 'sus4': .1, 'sus2': .16, 'add9': .16, 'dim': .2,
+        'm7b5': .12, 'dim7': .16, '+': .2, '7sus4': .14}
+# triad family of each type, for the diatonic prior
+FAM = {'': '', 'm': 'm', '7': '', 'maj7': '', 'm7': 'm', 'sus4': '', 'sus2': '', 'add9': '', 'dim': 'dim',
+       'm7b5': 'dim', 'dim7': 'dim', '+': '+', '7sus4': ''}
+_dia_cache = {}
+def diatonic_at(q):
+    """(root pc, quality) of the triads on each scale degree; minor keys also get major V."""
+    k_ = key_at_q(q)
+    if k_.name in _dia_cache: return _dia_cache[k_.name]
+    sc = [p_.pitchClass for p_ in k_.getScale().getPitches()[:7]]
+    out = set()
+    for i in range(7):
+        r_, t3, t5 = sc[i], sc[(i + 2) % 7], sc[(i + 4) % 7]
+        third, fifth = (t3 - r_) % 12, (t5 - r_) % 12
+        out.add((r_, '' if third == 4 and fifth == 7 else 'm' if third == 3 and fifth == 7 else 'dim'))
+    if k_.mode == "minor": out.add((sc[4], ''))
+    _dia_cache[k_.name] = out
+    return out
+cands = [(r, t) for r in range(12) for t in TYPES]
+W = np.zeros((NB, 12)); bass = [None] * NB
+tops = {}
+for on, off, p in RH: tops[on] = max(tops.get(on, 0), p)
+for on, off, p in allev:
+    b0 = floor(on)
+    mel = 0.45 if (p >= 60 and tops.get(on) == p) else 1.0
+    for b in range(max(0, b0), min(NB, ceil(off))):
+        ov = float(min(off, b + 1) - max(on, b))
+        if ov > 0: W[b, p % 12] += mel * ov * (1.5 if b == b0 else 1.0) * (1.3 if p < 55 else 1.0)
+struck = [False] * NB
+for b in range(NB):
+    # the bass: a low note struck in this beat (jazz/pop left hands state the root on the beat and
+    # leave it out of the upper voicing), else the lowest note still sounding
+    hit = [p for on, off, p in LH if b - 0.1 <= on < b + 0.5 and p < 52]
+    sounding = [p for on, off, p in LH if on <= b + 0.5 and off > b + 0.01]
+    if hit: bass[b] = min(hit) % 12; struck[b] = True
+    elif sounding: bass[b] = min(sounding) % 12
+def emis(b, r, t):
+    tot = W[b].sum()
+    if tot < 1e-6: return 0.0
+    tones = {(r + i) % 12 for i in TYPES[t]}
+    inw = sum(W[b, pc] for pc in tones); e = (inw - 0.8 * (tot - inw)) / tot - CPLX[t]
+    # every chord tone should actually be present for 4-note / colour chords
+    e -= 0.15 * sum(1 for pc in tones if W[b, pc] < 0.08 * tot)
+    bb = bass[b]
+    if bb is not None:
+        if struck[b]: e += 0.5 if bb == r else (0.0 if bb in tones else -0.35)
+        else: e += 0.3 if bb == r else (0.08 if bb in tones else -0.2)
+    if (r, FAM[t]) in diatonic_at(b): e += 0.12
+    return e
+nc = len(cands); V = np.full((NB, nc), -1e9); Bk = np.zeros((NB, nc), int)
+EM = np.array([[emis(b, r, t) for r, t in cands] for b in range(NB)])
+# a chord is heard over its half bar, not one beat: a sus4 or passing tone on beat 3 that resolves on
+# beat 4 is still one dominant chord. Pool each beat's evidence with the other beat(s) of its half bar.
+if BPB % 2 == 0 and not COMPOUND:
+    hb = BPB // 2
+    EP = EM.copy()
+    for b in range(NB):
+        h0 = (b // hb) * hb
+        others = [x for x in range(h0, min(h0 + hb, NB)) if x != b]
+        if others: EP[b] = EM[b] + 0.7 * EM[others].mean(axis=0)
+    EM = EP
+# root motion up a fourth (ii-V, V-I) is the commonest progression in tonal and jazz harmony
+ROOTS = np.array([r for r, t in cands])
+FOURTH = ((ROOTS[None, :] - ROOTS[:, None]) % 12 == 5) * 0.15     # [prev, next]
+V[0] = EM[0]
+for b in range(1, NB):
+    E = EM[b]
+    # chords change on the strong beats: 1, then the middle of the bar (beat 3 in 4/4), rarely between
+    pen = 0.3 if b % BPB == 0 else (0.4 if BPB % 2 == 0 and b % BPB == BPB // 2 else 0.8)
+    mv = V[b - 1][:, None] + FOURTH - pen                 # moving from any chord to each chord
+    best_prev = mv.argmax(axis=0)
+    for c in range(nc):
+        stay = V[b - 1, c]; move = mv[best_prev[c], c]
+        if stay >= move: V[b, c] = stay + E[c]; Bk[b, c] = c
+        else: V[b, c] = move + E[c]; Bk[b, c] = best_prev[c]
+c = int(V[-1].argmax()); path = [0] * NB
+for b in range(NB - 1, -1, -1): path[b] = c; c = Bk[b, c]
+# drop one-beat chromatic chords (passing harmonies): hold the previous chord instead
+runs = []
+for b in range(NB):
+    if runs and runs[-1][2] == path[b]: runs[-1][1] = b + 1
+    else: runs.append([b, b + 1, path[b]])
+for k, (a, z, c) in enumerate(runs):
+    r, t = cands[c]
+    if z - a == 1 and (r, FAM[t]) not in diatonic_at(a) and k > 0:
+        for b in range(a, z): path[b] = runs[k - 1][2]
+        runs[k][2] = runs[k - 1][2]
+# a major chord resolving up a fourth whose flat 7th is actually played is a dominant: write it as 7
+runs = []
+for b in range(NB):
+    if runs and runs[-1][2] == path[b]: runs[-1][1] = b + 1
+    else: runs.append([b, b + 1, path[b]])
+for k in range(len(runs) - 1):
+    a, z, c = runs[k]; r, t = cands[c]; r2 = cands[runs[k + 1][2]][0]
+    if t in ('', 'add9', 'sus4') and (r2 - r) % 12 == 5:
+        tot = W[a:z].sum(); sev = W[a:z, (r + 10) % 12].sum()
+        if tot > 0 and sev >= 0.04 * tot:
+            c7 = cands.index((r, '7sus4' if t == 'sus4' else '7'))
+            for b in range(a, z): path[b] = c7
+chords = []  # (offset, figure)
+prev = None
+for b in range(NB):
+    if W[b].sum() < 1e-6: continue
+    r, t = cands[path[b]]
+    tones = {(r + i) % 12 for i in TYPES[t]}
+    NAMES = names_at(b)
+    fig = NAMES[r] + t
+    if bass[b] is not None and bass[b] != r and bass[b] in tones and b % BPB in (0,) :
+        if t in ('add9', 'sus2') and (bass[b] - r) % 12 == 2: fig = NAMES[r]
+        fig += '/' + NAMES[bass[b]]
+    elif prev and prev.split('/')[0] == fig and b % BPB != 0:
+        fig = prev
+    if fig != prev:
+        chords.append((b, fig)); prev = fig
+print("chord symbols:", len(chords))
+
+# ------------------------------------------------------------------ assemble as one piano part (2 staves)
+pr = combine(flat_part(rh1), flat_part(rh2) if rh2 else None, clef.TrebleClef(), "up", "down")
+pl = combine(flat_part(lh1), flat_part(lh2) if lh2 else None, clef.BassClef(), "down" if lh2 else None, "up")
+# left hand: switch to treble clef where it sits well above middle C (avoids ledger-line stacks)
+cur = "bass"
+for m_ in pl.getElementsByClass("Measure"):
+    ps_ = [pt.midi for n_ in m_.recurse().notes for pt in n_.pitches]
+    if not ps_: continue
+    mean_, lo_ = sum(ps_) / len(ps_), min(ps_)
+    want = cur
+    if cur == "bass" and mean_ >= 63 and lo_ >= 57: want = "treble"
+    elif cur == "treble" and (mean_ < 60 or lo_ < 55): want = "bass"
+    if want != cur:
+        for c_ in list(m_.getElementsByClass(clef.Clef)): m_.remove(c_)
+        m_.insert(0, clef.TrebleClef() if want == "treble" else clef.BassClef())
+        cur = want
+rms = list(pr.getElementsByClass("Measure")); lms = list(pl.getElementsByClass("Measure"))
+for off, fig in chords:
+    mi, o = int(off // BPB), off % BPB
+    if mi < len(rms):
+        cs = harmony.ChordSymbol(fig)
+        cs.writeAsChord = False
+        rms[mi].insert(o * S, cs)
+sections = cfg.get("sections", {})
+for barno, label in sections.items():
+    i = int(barno) - 1
+    if i < len(rms):
+        rms[i].insert(0, expressions.RehearsalMark(label))
+        if i > 0:
+            rms[i - 1].rightBarline = bar.Barline("light-light"); lms[i - 1].rightBarline = bar.Barline("light-light")
+bpm = cfg.get("tempo_bpm") or int(round(60.0 / np.median(dts)))
+tempo_text = cfg.get("tempo_text", "")
+# show the tempo per quarter (or dotted quarter in compound time), as printed music does
+_ref = F(3, 2) if COMPOUND else F(1)
+mm = m21tempo.MetronomeMark(text=tempo_text or None, number=int(round(bpm * S / _ref)) if not cfg.get("tempo_bpm") else bpm,
+                            referent=duration.Duration(float(_ref)))
+mm.placement = "above"
+rms[0].insert(0, mm)
+rms[-1].rightBarline = bar.Barline("final"); lms[-1].rightBarline = bar.Barline("final")
+# a first bar that starts with whole beats of rest in both staves is a pickup (anacrusis): print it
+# short, as published music does, instead of a full bar opening with rests
+def _pickup(ms):
+    starts = [float(n_.getOffsetInHierarchy(m_)) for m_ in ms for n_ in m_.recurse().notes]
+    if not starts: return 0
+    lead = min(starts); beat = float(S)
+    lead = floor(lead / beat + 1e-6) * beat
+    return lead if beat - 1e-6 <= lead < BPB * beat - 1e-6 else 0
+_lead = _pickup([rms[0], lms[0]])
+if _lead:
+    for m_ in (rms[0], lms[0]):
+        for cont in [m_] + list(m_.getElementsByClass(stream.Voice)):
+            for el in list(cont.elements):
+                if isinstance(el, stream.Voice): continue
+                o_ = float(el.offset)
+                if isinstance(el, (note.GeneralNote, harmony.ChordSymbol)):
+                    if o_ < _lead - 1e-6:
+                        if el.isRest: cont.remove(el)
+                        continue
+                    cont.coreSetElementOffset(el, o_ - _lead)
+            cont.coreElementsChanged()
+        m_.paddingLeft = _lead
+        if m_.rightBarline is not None and m_.rightBarline.type == "double": m_.rightBarline = None   # no double bar after a pickup
+    print("pickup bar:", _lead / float(S), "beats")
+for p_ in (pr, pl): p_.partName = ""; p_.partAbbreviation = ""
+s = stream.Score()
+s.metadata = metadata.Metadata(); s.metadata.title = title
+s.insert(0, pr); s.insert(0, pl)
+s.insert(0, layout.StaffGroup([pr, pl], name="", symbol="brace", barTogether=True))
+s.write("musicxml", fp=out_path)
+import re as _re
+_x = open(out_path, encoding="utf-8").read()
+if tempo_text:
+    _x = _re.sub(r'<direction>(\s*<direction-type>\s*<words[^>]*>' + _re.escape(tempo_text) + r'</words>)',
+                 r'<direction placement="above">\1', _x)
+open(out_path, "w", encoding="utf-8").write(_x)
+print("bars:", nbars, "wrote", out_path)
+# the notes as notated, mapped back to recording time: verify.py compares them with the audio
+tm = pretty_midi.PrettyMIDI()
+for nm_, seqs in (("RH", (rh1, rh2)), ("LH", (lh1, lh2))):
+    inst = pretty_midi.Instrument(0, name=nm_)
+    for seq in seqs:
+        for on, ps, d in seq:
+            t0, t1 = to_t(on + first_bar), to_t(on + d + first_bar)
+            for p in ps: inst.notes.append(pretty_midi.Note(80, int(p), t0, max(t1, t0 + 0.05)))
+    tm.instruments.append(inst)
+tm.write(out_path + ".timed.mid")
+# bars where the beat tracker skipped or merged beats (fermatas, free time): rhythm there is a best guess
+unsure = sorted({int((M[i + 1] - first_bar) // BPB) + 1 for i, k in enumerate(ks) if k == 0} |
+                {int((m_ - first_bar) // BPB) + 1 for m_ in unfilled})
+json.dump({"beats_per_bar": BPB, "meter": TS_STR or (f"{BPB * 3}/8" if COMPOUND else f"{BPB}/4"), "bars": nbars,
+           "tempo_bpm": bpm, "chords": chords, "keys": [[b_, k_.tonicPitchNameWithCase] for b_, k_ in KEYS],
+           "bar_times": [round(to_t(b_ * BPB + first_bar), 3) for b_ in range(nbars + 1)],
+           "uncertain_bars": [b_ for b_ in unsure if 1 <= b_ <= nbars],
+           "triplet_bars": sorted({int((b_ - first_bar) // BPB) + 1 for b_ in (TRIPB or [])})},
+          open(out_path + ".json", "w"), indent=1)
