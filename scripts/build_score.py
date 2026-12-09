@@ -346,10 +346,27 @@ def unanticipate(evs, keep_top=False):
     for on, off, p in evs: tops[on] = max(tops.get(on, 0), p)
     mine = {on for on, _, _ in evs}
     out, moved = [], 0
+    nxt_top = tops  # top note of this hand at each onset
+    by_on = {}
+    for on, off, p in evs: by_on.setdefault(on, []).append(p)
     for on, off, p in evs:
         b = on - F(3, 4)
         sixteenths = (b + F(1, 4)) in ALL_ON or (b + F(1, 2)) in mine or (b - F(1, 4)) in ALL_ON
-        if on % 1 == F(3, 4) and not sixteenths and (on + F(1, 4)) in ALL_ON and not (keep_top and p == tops[on]):
+        # an inner note of the next chord caught a 16th early, under a melody 8th on the "and"
+        # (The First Noel bar 14: C#5 on 3.5, D4 at 3.75 = bottom of bar 15's G chord). Not real
+        # 16th motion: it sits well below the note before it and under the next beat's top note.
+        before = [tops[on - k] for k in (F(1, 4), F(1, 2), F(3, 4)) if (on - k) in tops]  # melody earlier in the beat
+        inner_early = (on % 1 == F(3, 4) and before and max(before) - p >= 5
+                       and nxt_top.get(on + F(1, 4), 0) > p
+                       and (b + F(1, 4)) not in ALL_ON and (b - F(1, 4)) not in ALL_ON)
+        # a chord rolled up from the bottom (D4 … G4 … D5 over ~0.17 s) caught its bottom note a 16th
+        # early: the next chord in this hand doubles it an octave+ higher and sits wholly above it
+        nxt = by_on.get(on + F(1, 4), [])
+        rolled = (on % 1 == F(3, 4) and len(by_on.get(on, [])) == 1 and (b + F(1, 4)) not in mine
+                  and nxt and min(nxt) > p and any(q % 12 == p % 12 and q > p for q in nxt))
+        if (inner_early or rolled) and (on + F(1, 4)) in ALL_ON:
+            on = on + F(1, 4); off = max(off, on + F(1, 4)); moved += 1
+        elif on % 1 == F(3, 4) and not sixteenths and (on + F(1, 4)) in ALL_ON and not (keep_top and p == tops[on]):
             on = on + F(1, 4); off = max(off, on + F(1, 4)); moved += 1
         out.append((on, off, p))
     return out, moved
