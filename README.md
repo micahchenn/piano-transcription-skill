@@ -67,6 +67,7 @@ Without Claude, run the automatic part directly:
 | `melody_map.py`, `score_bars.py`, `notes_at.py` | readouts for labelling sections and fixing bars |
 | `grade_reference.py`, `grade_chords.py` | grading against a reference edition |
 | `enrich_chords.py` | "richer chords" edition: jazz colour tones inside the voicings, kept playable |
+| `make_version.py` | one command: arranged version (richer chords, intro, tag), engraved, checked, with playback |
 | `insert_bars.py`, `play_score.py` | add a composed intro/tag to a score; hear any score at a steady tempo |
 
 ## Rights

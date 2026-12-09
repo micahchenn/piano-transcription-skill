@@ -9,7 +9,7 @@ bars.json: a list of blocks, each inserted before bar `before` (bar numbers of t
 Pitches use music21 names (flats "-"). Each staff of a new bar is one voice; gaps become rests.
 The first bar keeps the clef, key, time signature and tempo mark wherever the score now starts.
 """
-import sys, json, copy
+import sys, json
 from music21 import converter, stream, note, chord, harmony, expressions, bar, clef, key, meter, tempo
 
 src, spec_path, out = sys.argv[1:4]
@@ -56,6 +56,14 @@ for part in (rh_part, lh_part):
                 first.remove(el); new_order[0].insert(0, el)
         for el in list(first.getElementsByClass(expressions.TextExpression)):   # tempo words ("Jazz ballad")
             first.remove(el); new_order[0].insert(0, el)
+    # a pickup bar that is no longer first becomes a full bar: rests, then the pickup notes
+    for m in ms:
+        pad = float(m.paddingLeft or 0)
+        if pad and m is not new_order[0]:
+            for el in list(m.notesAndRests): el.offset = el.offset + pad
+            for el in list(m.getElementsByClass(harmony.ChordSymbol)): el.offset = el.offset + pad
+            m.paddingLeft = 0
+            m.makeRests(fillGaps=True, inPlace=True, timeRangeFromBarDuration=False, refStreamOrTimeRange=(0, bar_ql))
     for m in ms: part.remove(m)
     off = 0.0
     for i, m in enumerate(new_order):

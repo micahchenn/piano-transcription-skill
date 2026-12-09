@@ -1,6 +1,6 @@
 ---
 name: piano-transcription
-description: Turn a solo piano recording (YouTube link or audio file) into accurate, print-quality sheet music — PDF + MusicXML + MIDI — with correct left/right hands, melody voice, triplets, 6/8 and other compound meters, jazz and pop chord symbols, section labels (Intro/Verse/Refrain), key changes and a publisher-style title block, checked bar by bar against the recording. Use when the user says "transcribe" with a YouTube link or audio file, or wants sheet music, a transcription, a score or chords from a piano recording or video.
+description: Turn a solo piano recording (YouTube link or audio file) into accurate, print-quality sheet music — PDF + MusicXML + MIDI — with correct left/right hands, melody voice, triplets, 6/8 and other compound meters, jazz and pop chord symbols, section labels (Intro/Verse/Refrain), key changes and a publisher-style title block, checked bar by bar against the recording. Use when the user says "transcribe" with a YouTube link or audio file, or wants sheet music, a transcription, a score or chords from a piano recording or video. Also makes arranged versions of a transcription (richer jazz chords, a new intro, a tag ending) when the user asks for a version, touch-ups or richer chords.
 ---
 
 # Piano recording → publishable sheet music
@@ -296,6 +296,21 @@ with their times, and `compare.wav` / the bar clips so the user can confirm them
 say what was verified and what is left to the user's ear.
 
 ## Touch-ups: "richer chords" and other edits to the arrangement
+
+**One command** (use this by default; "make a version", "richer chords", "add an intro"):
+```bash
+$P $K/make_version.py <transcription dir> --out <new dir> [--chords rich|subtle|none] [--no-intro] [--no-tag]
+```
+It copies what it needs (the transcription is not changed), runs enrich → build → prune until every
+hand is playable, inserts a 4-bar intro and a 2-bar tag transposed to the piece's key, engraves with an
+"arrangement with …" subtitle and a "for personal use" footer, writes proof pages and playback.wav,
+and prints a check (bar count, overfull bars, hard stretches; exit 1 on a problem). It skips the intro
+when the piece already has one, and the tag when the last bar isn't a struck final chord. It also skips
+both for minor keys and meters other than 4/4, and says so. Then read every proof page, and send the
+PDF and playback.wav. Tested on: the Merry Little Christmas ballad (A♭, full intro + tag), Jingle Bells
+(stride, own intro, tied ending: both skipped), the Bach prelude (C, tied ending), and a minor 3/4 case.
+
+The manual steps below are what it runs, for custom changes.
 
 When the user asks to change the music itself (not fix the transcription), work in a copy of the
 folder so the faithful transcription stays as it is. Title the edition (subtitle "… · richer-chords

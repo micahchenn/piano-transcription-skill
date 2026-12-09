@@ -81,7 +81,9 @@ for n in notes:
     else: groups.append([n.start, [n]])
 
 adds, names, done_half = [], {}, defaultdict(int)
-SKIP = {(round(float(t_), 2), int(p_)) for t_, p_ in cfg.get("enrich_skip", [])}
+SKIP = [(float(t_), int(p_)) for t_, p_ in cfg.get("enrich_skip", [])]
+def skipped(t, p):            # times are compared with a tolerance: rounding put 31.2249 and 31.225 apart
+    return any(sp == p and abs(st - t) < 0.01 for st, sp in SKIP)
 # notes this script added before are replaced, not stacked
 _prev = {(round(float(s_), 2), pretty_midi.note_name_to_number(nm)) for s_, e_, nm in cfg.get("edits", {}).get("add", [])}
 notes = [n for n in notes if (round(n.start, 2), n.pitch) not in _prev]
@@ -105,7 +107,7 @@ for t, g in groups:
         for p in range(55, top - 2):                                      # G3 up to a minor 3rd below the melody
             if p % 12 != pc: continue
             d = min(abs(p - x) for x in ps + [x[2] for x in adds if abs(x[0] - t) < 0.01])
-            if d < 2 or top - p < 3 or (round(t, 2), p) in SKIP: continue
+            if d < 2 or top - p < 3 or skipped(t, p): continue
             if best is None or d > best[0] or (d == best[0] and abs(p - 64) < abs(best[1] - 64)): best = (d, p)
         if best is None or len(ps) + len(added) >= 7: continue
         adds.append((round(t, 3), round(max(end, t + 0.15), 3), best[1])); ps.append(best[1]); ps.sort()
