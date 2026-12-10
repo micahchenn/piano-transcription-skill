@@ -534,10 +534,62 @@ def clip(seq, max_len=6, inner=False, lh=False):
         out.append((on, sorted(set(ps)), d))
     return out
 
+def stop_at_step(va, vb):
+    """A note printed held while the same hand strikes the key a step away (1-2 semitones) ends there:
+    the hand can't hold D4 while it plays D#4, and the page shows a second clash that isn't played.
+    clip() holds a voice's note until that voice's next note, which can run past a chord in the other
+    voice (O Come, All Ye Faithful bars 25, 63: an inner D4 printed through a D#4)."""
+    strikes = sorted({(on, p) for on, ps, _ in va + vb for p in ps})
+    # only the moving inner voice: a held melody (or bass) note over an inner line a step away is
+    # real and playable (a suspension, finger 5 holding while 4 moves)
+    nv = []
+    for on, ps, d in vb:
+        cut = [t for t, q in strikes if on < t < on + d and any(1 <= abs(q - p) <= 2 for p in ps)]
+        if cut and min(cut) - on >= F(1, 4): d = min(cut) - on
+        nv.append((on, ps, d))
+    return va, nv
+
+def time_order_accidentals(part):
+    """Accidentals in playing order across both voices of a staff. music21 walks voice 1 and then
+    voice 2, so an inner E4 on beat 1 got a natural because an E#4 on beat 3 (other voice) came first
+    in its walk (O Come, All Ye Faithful bars 56, 63). Rule: an accidental shows when the note's
+    alteration differs from what the key and earlier notes of the bar (same octave) set; a courtesy
+    one when the previous bar altered that note and this bar hasn't touched it yet."""
+    ks_alt = {}; prev_bar = {}
+    for meas in part.getElementsByClass("Measure"):
+        for ks_ in meas.getElementsByClass(key.KeySignature):     # a key change sits in its bar
+            ks_alt = {p_.step: p_.alter for p_ in ks_.alteredPitches}
+        evs = []
+        for n_ in meas.recurse().notes:
+            if n_.duration.isGrace: continue
+            off_ = float(n_.getOffsetInHierarchy(meas))
+            for pt in n_.pitches: evs.append((off_, pt, n_))
+        evs.sort(key=lambda e: e[0])
+        state = {}; this_bar = {}
+        for off_, pt, n_ in evs:
+            k_ = (pt.step, pt.octave); alt_ = pt.alter
+            tied_on = n_.tie is not None and n_.tie.type in ("stop", "continue")
+            if tied_on and off_ == 0:            # held over the bar line: no new accidental
+                if pt.accidental is not None: pt.accidental.displayStatus = False
+                state[k_] = alt_; continue
+            cur = state.get(k_, ks_alt.get(pt.step, 0))
+            show = alt_ != cur or (k_ not in state and prev_bar.get(k_, alt_) != alt_)
+            if show:
+                if pt.accidental is None: pt.accidental = pitch.Accidental(alt_)
+                pt.accidental.displayStatus = True
+            elif pt.accidental is not None:
+                pt.accidental.displayStatus = False
+            state[k_] = alt_
+            this_bar[k_] = alt_
+        # the alterations still in force at the bar line (the last one of each note), if not the key's
+        prev_bar = {k_: a_ for k_, a_ in this_bar.items() if a_ != ks_alt.get(k_[0], 0)}
+
 rh1, rh2 = to_voices(RH, top=True)
 rh1, rh2 = clip(rh1), clip(rh2, inner=True)
 lh1, lh2 = to_voices(LH, top=False)          # held bass = voice 1, notes moving above it = voice 2
 lh1, lh2 = clip(lh1, lh=True), clip(lh2, inner=True, lh=True)
+rh1, rh2 = stop_at_step(rh1, rh2)
+lh1, lh2 = stop_at_step(lh1, lh2)
 print("RH voice2 events:", len(rh2), "LH voice2 events:", len(lh2))
 
 # ------------------------------------------------------------------ keys
@@ -726,6 +778,7 @@ def combine(m1, m2, cl, stem1, stem2):
         part.append(meas)
     respell(part)
     part.makeAccidentals(inPlace=True, overrideStatus=True, cautionaryNotImmediateRepeat=False)
+    time_order_accidentals(part)
     # every triplet group needs its bracket marked (music21 only marks some), or the "3" isn't printed
     from music21.stream import makeNotation as _mn
     for meas in part.getElementsByClass("Measure"):
