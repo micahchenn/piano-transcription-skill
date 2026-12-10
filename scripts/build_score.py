@@ -834,14 +834,14 @@ for b in range(NB):
         chords.append((b, fig)); prev = fig
 # chord names set by hand (or by enrich_chords.py): {"bar.beat": "E-13"} replaces / adds the symbol there
 for k_, fig_ in cfg.get("chord_names", {}).items():
-    b_, bt_ = k_.split(".") if "." in k_ else (k_, "1")
+    b_, bt_ = k_.split(".", 1) if "." in k_ else (k_, "1")
     off_ = bar_start(int(b_) - 1) + float(bt_) - 1
     off_ = int(off_) if float(off_).is_integer() else off_
     chords = [(o, f) for o, f in chords if abs(o - off_) > 1e-6] + ([(off_, fig_)] if fig_ else [])   # "" removes a symbol
 chords.sort(key=lambda x: x[0])
 # a detected symbol restating a named chord's root within its half bar is redundant: drop it
 if cfg.get("chord_names"):
-    _named = {bar_start(int(k.split(".")[0]) - 1) + float(k.split(".")[1] if "." in k else 1) - 1 for k in cfg["chord_names"]}
+    _named = {bar_start(int(k.split(".", 1)[0]) - 1) + float(k.split(".", 1)[1] if "." in k else 1) - 1 for k in cfg["chord_names"]}
     _keep = []
     for o, f in chords:
         prev = _keep[-1] if _keep else None
@@ -870,8 +870,16 @@ for m_ in pl.getElementsByClass("Measure"):
     if cur == "bass" and _b - _t >= 3: want = "treble"
     elif cur == "treble" and _t - _b >= 2: want = "bass"
     if want != cur:
+        # change at the half bar when only the second half needs it (Joy to the World bar 24: a low E3 held
+        # for two beats, then the hand climbs to E4-B4; a clef at the barline put E3 on 4 ledger lines)
+        half_ = float(m_.barDuration.quarterLength) / 2
+        first_ = [pt.diatonicNoteNum for n_ in m_.recurse().notes if float(n_.getOffsetInHierarchy(m_)) < half_ for pt in n_.pitches]
+        def _led1(lo, hi): return sum(max(0, (d - hi) // 2) + max(0, (lo - d) // 2) for d in first_)
+        _fb = _led1(pitch.Pitch("G2").diatonicNoteNum, pitch.Pitch("A3").diatonicNoteNum)
+        _ft = _led1(pitch.Pitch("E4").diatonicNoteNum, pitch.Pitch("F5").diatonicNoteNum)
+        at_ = half_ if first_ and ((_ft - _fb) if want == "treble" else (_fb - _ft)) >= 2 else 0
         for c_ in list(m_.getElementsByClass(clef.Clef)): m_.remove(c_)
-        m_.insert(0, clef.TrebleClef() if want == "treble" else clef.BassClef())
+        m_.insert(at_, clef.TrebleClef() if want == "treble" else clef.BassClef())
         cur = want
 # right hand: 8va over passages that climb far above the staff (no stacks of 5+ ledger lines).
 # A run of consecutive RH onsets whose lowest note is A5 or higher and which reaches G6 gets an 8va.
@@ -890,7 +898,7 @@ rms = list(pr.getElementsByClass("Measure")); lms = list(pl.getElementsByClass("
 # played into a note: Draw Me Nearer bar 90-91, D4 C4 0.11 s apart before B3, which the 16th grid
 # printed as a D4+C4 chord). Remove the played notes with "edits" so they aren't also notated.
 for k_, ps_ in cfg.get("grace_notes", {}).items():
-    b_, bt_ = (k_.split(".") + ["1"])[:2]
+    b_, bt_ = (k_.split(".", 1) + ["1"])[:2]   # "5.4.5" = bar 5, beat 4.5
     m_ = rms[int(b_) - 1]; o_ = (float(bt_) - 1) * float(S)
     cont = next((c for c in [m_] + list(m_.getElementsByClass(stream.Voice))
                  if any(abs(float(n_.offset) - o_) < 1e-6 for n_ in c.notes)), None)
@@ -949,10 +957,14 @@ if _lead:
 for p_ in (pr, pl): p_.partName = ""; p_.partAbbreviation = ""
 # a piece ending on one held chord (struck on beat 1 of the last bar, nothing after) gets a fermata
 _last = [list(p_.getElementsByClass("Measure"))[-1] for p_ in (pr, pl)]
-_lastn = [n_ for m_ in _last for n_ in m_.recurse().notes]
-if _lastn and all(float(n_.offset) == 0 for n_ in _lastn):
+_lastn = [n_ for m_ in _last for n_ in m_.recurse().notes if not isinstance(n_, harmony.ChordSymbol)]
+# (or on a later beat, held to the end of the bar: a final chord on beat 3 of a 4/4 bar, Joy to the World)
+_lo = max((float(n_.offset) for n_ in _lastn), default=0)
+_bard = float(_last[0].barDuration.quarterLength)
+_fin = [n_ for n_ in _lastn if float(n_.offset) == _lo]
+if _lastn and (_lo == 0 or (all(abs(float(n_.offset) + float(n_.quarterLength) - _bard) < 1e-6 for n_ in _fin) and _bard - _lo >= float(S))):
     for j_, m_ in enumerate(_last):
-        ns_ = list(m_.recurse().notes)
+        ns_ = [n_ for n_ in m_.recurse().notes if float(n_.offset) == _lo and not isinstance(n_, harmony.ChordSymbol)]
         if ns_:
             f_ = expressions.Fermata(); f_.type = "upright" if j_ == 0 else "inverted"
             el_ = max(ns_, key=lambda n_: max(p.midi for p in n_.pitches)) if j_ == 0 else min(ns_, key=lambda n_: min(p.midi for p in n_.pitches))

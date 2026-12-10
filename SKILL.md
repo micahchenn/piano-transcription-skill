@@ -253,6 +253,7 @@ Then fix it in piece.json, never by hand-editing output:
   (LH D3 A3 D4 E4 | RH F#4 G#4 A4) means the split is wrong.
 - a wrong chord symbol → `"chord_names": {"61.3": "E7sus4"}`; `""` removes one. Check each symbol
   against the notes sounding (score_bars.py); detected symbols can run a half bar early or late.
+  Off-beat keys work too: `"4.1.5": "A#dim"` (bar 4, beat 1½: a passing chord on a chromatic bass walk).
 - triplet vs straight wrong → `"triplets": "off"` or `"all"`. Wrong meter → `"meter"`.
 - wrong key → `"keys"`.
 - **held stanza endings** (hymns especially): the performer holds the last note of a stanza 2 beats
@@ -268,6 +269,10 @@ Then fix it in piece.json, never by hand-editing output:
   `"edits": {"remove": [[407.75, "D4"], [407.87, "C4"]]}` plus `"grace_notes": {"91.1": ["D4", "C4"]}`
   (one note: slashed acciaccatura; several: 16th graces). verify.py then lists them as "dropped".
   Find them by comparing each notated chord's played onsets: a short note well ahead of the rest.
+  Off-beat keys work too: `"5.4.5": ["G4"]` (bar 5, beat 4½). Joy to the World (Selah, Dec 2026) had
+  17 of these: a G→F♯ or F♯→E lead-in 0.15–0.2 s ahead of its note at every "prepare Him room", and
+  quick upward sweeps into a melody note. A sweep whose notes the pedal holds is still a grace group.
+  Check `remove` hits the right note: it takes every same-pitch note within 0.08 s.
 - bar lines on the wrong beats (the tune's strong notes land on beat 3, or chords change mid-bar):
   the tracker's downbeats were off. Check bars of unusual length in `bar_times`. Only set
   `"irregular_bars": true` if the music really changes bar length. To find a drift, list every
