@@ -25,13 +25,15 @@ a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 info = json.load(open(a.score + ".json"))
 BT = info["bar_times"]; BPB = info["beats_per_bar"]; NBAR = info["bars"]
+_BS = info.get("bar_starts") or [i * BPB for i in range(NBAR + 1)]
+def _blen(b): return (_BS[b] - _BS[b - 1]) if b < len(_BS) else BPB   # beats in bar b (1-based)
 name = pretty_midi.note_number_to_name
 
 def bar_of(t): return min(max(bisect.bisect_right(BT, t), 1), NBAR)
 def beat_len(t):
-    b = bar_of(t); return max((BT[b] - BT[b - 1]) / BPB, 0.15)
+    b = bar_of(t); return max((BT[b] - BT[b - 1]) / _blen(b), 0.15)
 def beat_pos(t):
-    b = bar_of(t); return 1 + (t - BT[b - 1]) / max(BT[b] - BT[b - 1], 1e-6) * BPB
+    b = bar_of(t); return 1 + (t - BT[b - 1]) / max(BT[b] - BT[b - 1], 1e-6) * _blen(b)
 def where(t): return f"bar {bar_of(t)} beat {beat_pos(t):.1f} ({t:.2f}s)"
 def notes_of(path):
     return sorted([n for i in pretty_midi.PrettyMIDI(path).instruments for n in i.notes], key=lambda n: (n.start, n.pitch))

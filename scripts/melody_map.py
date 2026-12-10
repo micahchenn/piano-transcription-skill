@@ -5,7 +5,9 @@ from music21 import converter, stream
 s = converter.parse(sys.argv[1]); rh = s.parts[0]
 info = json.load(open(sys.argv[1] + ".json")); bpb = info["beats_per_bar"]
 ch = {}
-for b, f in info["chords"]: ch.setdefault(b // bpb + 1, []).append(f.replace("-", "b"))
+_bs = info.get("bar_starts") or [i * bpb for i in range(info["bars"] + 1)]   # bars may differ in length ("bar_beats")
+import bisect
+for b, f in info["chords"]: ch.setdefault(bisect.bisect_right(_bs, b + 1e-9), []).append(f.replace("-", "b"))
 print("keys:", info["keys"])
 for m in rh.getElementsByClass("Measure"):
     vs = m.getElementsByClass(stream.Voice); src = vs[0] if len(vs) else m

@@ -248,11 +248,32 @@ Then fix it in piece.json, never by hand-editing output:
   (times from the report. Add a note only when the spectrum flag, the musical context, and at least
   one model or the bar's harmony agree. When unsure, leave it for the user's listening check).
 - a wrong hand split in a passage → `"hand_split": {"23-24": "C4"}` (notes from C4 up go to RH).
+  Per beat: `{"58.2": "E4", "58.3": "C4"}` (bar 58 from beat 2, then from beat 3). Read every bar
+  as a pianist would: a hand holding a chord while reaching under it, or a 16th run split mid-figure
+  (LH D3 A3 D4 E4 | RH F#4 G#4 A4) means the split is wrong.
+- a wrong chord symbol → `"chord_names": {"61.3": "E7sus4"}`; `""` removes one. Check each symbol
+  against the notes sounding (score_bars.py); detected symbols can run a half bar early or late.
 - triplet vs straight wrong → `"triplets": "off"` or `"all"`. Wrong meter → `"meter"`.
 - wrong key → `"keys"`.
+- **held stanza endings** (hymns especially): the performer holds the last note of a stanza 2 beats
+  longer than written, so the next stanza starts on beat 3. Line up a landmark (the verse's first
+  downbeat, a refrain cadence) across stanzas, in beats. Each 2-beat slip is a 2/4 bar there:
+  `"bar_beats": {"22": 2}` (printed with the meter changes; the bar holds the tied note + pickup).
+  `"start_shift": 2` moves bar 1 two beats later when the intro itself starts mid-bar. A ritardando
+  the tracker counted as one beat too many: `"beat_counts": {"307.56": 1}` (tracker interval start → beats).
+  A passage where the tracker locked onto a dotted lilt (stray triplets/16ths): `"downbeats_set"`.
+  Tested Dec 2026 on "Draw Me Nearer" (Selah): 4 two-beat holds plus 1 ritardando; every stanza then
+  started on beat 1.
 - bar lines on the wrong beats (the tune's strong notes land on beat 3, or chords change mid-bar):
   the tracker's downbeats were off. Check bars of unusual length in `bar_times`. Only set
-  `"irregular_bars": true` if the music really changes bar length.
+  `"irregular_bars": true` if the music really changes bar length. To find a drift, list every
+  bass chord's beat position (they belong on 1 and 3): Amazing Grace's slow final verse had every
+  chord on beat 4, tied over the bar, for 10 bars. Fix with `"downbeats_set": [t1, t2, ...]` (the
+  real downbeats in seconds, read from the chord changes and the tune's form: a hymn verse is 16
+  bars). One beat the tracker missed under a held note: `"beats_add": [224.90]`. Check the bar count
+  afterwards: adding a lone beat can shift every later bar line.
+- Piece.json keys use the build's bar numbers (a pickup is bar 1). With a pickup the printed score
+  numbers it bar 0, so printed numbers are one less: convert when telling the user.
 To read the notation of any bar as text (beat, pitches, length, ties): `$P $K/score_bars.py score.musicxml 12,13`.
 Rebuild (step 4), re-run verify. Target before engraving: notation matches the verified notes ≥ 99.5%,
 0 dropped / 0 added, every remaining flagged bar either fixed or noted as "check by ear" with a reason.

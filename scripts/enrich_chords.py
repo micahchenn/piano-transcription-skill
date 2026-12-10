@@ -42,6 +42,8 @@ if a.prune:
     sys.exit(0)
 info = json.load(open(a.info, encoding="utf-8")); cfg = json.load(open(a.piece, encoding="utf-8"))
 bt, bpb = info["bar_times"], info["beats_per_bar"]
+_bs = info.get("bar_starts") or [i * bpb for i in range(len(bt))]   # bars may differ in length ("bar_beats")
+import bisect as _bisect
 # the harmony as transcribed, saved on the first run: later runs read a score whose symbols were renamed
 if "enrich_base_chords" not in cfg: cfg["enrich_base_chords"] = info["chords"]
 chords = sorted((float(o), f) for o, f in cfg["enrich_base_chords"])
@@ -57,7 +59,7 @@ def q_of(t):
     """recording time -> beats from the start of bar 1"""
     b = int(np.searchsorted(bt, t, side="right")) - 1
     b = min(max(b, 0), len(bt) - 2)
-    return b * bpb + bpb * (t - bt[b]) / (bt[b + 1] - bt[b])
+    return _bs[b] + (_bs[b + 1] - _bs[b]) * (t - bt[b]) / (bt[b + 1] - bt[b])
 
 def chord_at(q):
     cur, nxt = None, None
@@ -114,7 +116,7 @@ for t, g in groups:
         added.append(iv)
     if not added: continue
     nm = name2 if len(added) >= 2 else name1
-    bar, beat = int(off // bpb) + 1, off % bpb + 1
+    _i = _bisect.bisect_right(_bs, off + 1e-9) - 1; bar, beat = _i + 1, off - _bs[_i] + 1
     names[f"{bar}.{beat:g}"] = root_name + nm + slash
 
 cfg.setdefault("edits", {})

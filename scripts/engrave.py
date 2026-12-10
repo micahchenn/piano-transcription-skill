@@ -50,8 +50,12 @@ if first_page_measures < total_measures:
     rest.redoLayout()
     for i in range(1, rest.getPageCount() + 1):
         svg = rest.renderToSVG(i)
-        if i == 1:  # continuation page: no repeated time signature
-            svg = re.sub(r'<g id="[^"]*" class="meterSig">.*?</g>', '', svg, flags=re.S)
+        if i == 1:  # continuation page: no repeated time signature (only the opening one, once per
+            # staff; a real meter change later on the page, a 2/4 bar from "bar_beats", stays)
+            _xml_ms = re.findall(r"<measure\b.*?</measure>", open(xml, encoding="utf-8").read(), flags=re.S)
+            _starts_with_change = first_page_measures < len(_xml_ms) and "<time" in _xml_ms[first_page_measures]
+            if not _starts_with_change:
+                svg = re.sub(r'<g id="[^"]*" class="meterSig">.*?</g>', '', svg, count=2, flags=re.S)
         svgs.append(svg)
 print("pages:", len(svgs), "measures on p1:", first_page_measures, "total:", total_measures)
 
