@@ -16,7 +16,7 @@ piece.json (every field optional):
 Writes <out.musicxml>, <out.musicxml>.json (chords, keys, bar start times, uncertain bars) and
 <out.musicxml>.timed.mid (the notated notes mapped back to recording time, for verify.py).
 """
-import sys, copy
+import sys, copy, bisect
 from fractions import Fraction as F
 from math import floor, ceil
 import numpy as np, pretty_midi
@@ -452,6 +452,13 @@ def unanticipate(evs, keep_top=False):
         # chromatic passing note (A–B–C–C# bass walk), and moved it prints as a C/C# clash
         if any(abs(q - p) == 1 for q in by_on.get(on + F(1, 4), [])):
             out.append((on, off, p)); continue
+        # struck together with the melody note, which stays on its 16th, at the interval the previous chord
+        # had below its melody (parallel 6ths/3rds): harmony of that melody note, not an early attack of the next beat (Joy to the World intro: B5 over D5 on the last 16th,
+        # parallel sixths D6/F#5 C#6/E5 B5/D5 into A5)
+        _pv = [o_ for o_ in by_on if on - 1 <= o_ < on and len(by_on[o_]) >= 2]
+        if keep_top and on % 1 == F(3, 4) and p < tops[on] and _pv and any(
+                abs((tops[on] - p) - (max(by_on[o_]) - q)) <= 1 for o_ in [max(_pv)] for q in by_on[o_] if q < max(by_on[o_])):
+            out.append((on, off, p)); continue
         if (inner_early or rolled) and (on + F(1, 4)) in ALL_ON:
             on = on + F(1, 4); off = max(off, on + F(1, 4)); moved += 1
         elif on % 1 == F(3, 4) and not sixteenths and (on + F(1, 4)) in ALL_ON and not (keep_top and p == tops[on]):
@@ -461,6 +468,20 @@ def unanticipate(evs, keep_top=False):
 LH, m1 = unanticipate(LH)
 RH, m2 = unanticipate(RH, keep_top=True)
 print("RH notes", len(RH), "LH notes", len(LH), "anticipations moved:", m1 + m2)
+# a right-hand note the pedal kept sounding ends when the hand's next chord strikes a note a step away
+# (1-2 semitones): that is the line moving on (melody C#6 -> B5, G4 -> F#4), not a held voice. Left
+# held, it printed the melody as two overlapping voices with seconds between them (Joy to the World).
+_rh_on = sorted({on for on, _, _ in RH}); _rh_at = {}
+for on, off, p in RH: _rh_at.setdefault(on, []).append(p)
+_nstep = 0
+for i_, (on, off, p) in enumerate(RH):
+    j_ = bisect.bisect_right(_rh_on, on)
+    if j_ >= len(_rh_on) or off <= _rh_on[j_]: continue
+    nx_ = _rh_at[_rh_on[j_]]; top_ = p == max(_rh_at[on])
+    # same role only: the melody stepping to the next melody note, or an inner note to an inner note
+    if any(1 <= abs(q - p) <= 2 and (q == max(nx_)) == top_ for q in nx_):
+        RH[i_] = (on, _rh_on[j_], p); _nstep += 1
+print("RH notes ended at a step in their line:", _nstep)
 
 # ------------------------------------------------------------------ voices
 def to_voices(evs, top=True, max_len=6):
@@ -640,6 +661,15 @@ def respell(prt):
         names = [x.name for x in ks.pitches]
         tones = None
         for pt in el.pitches:
+            # a key note borrowed into a chromatic chord takes the chord's spelling (D major's C# under a
+            # Db chord is Db: Joy to the World interlude, Bb-C-Db-Eb-F-G)
+            if pt.name in names and pt.accidental is not None and pt.accidental.alter != 0:
+                if tones is None: tones = _chord_tones_at(float(el.getOffsetInHierarchy(prt)) / float(S))
+                same = [t for t in tones if t != pt.name and pitch.Pitch(t).pitchClass == pt.pitchClass]
+                if tones and pt.name not in tones and same:
+                    m_ = pt.midi; pt.name = same[0]
+                    pt.octave += (m_ - pt.midi) // 12
+                    continue
             if pt.name not in names:
                 if tones is None: tones = _chord_tones_at(float(el.getOffsetInHierarchy(prt)) / float(S))
                 same = [t for t in tones if t != pt.name and pitch.Pitch(t).pitchClass == pt.pitchClass]

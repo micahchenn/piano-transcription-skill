@@ -142,6 +142,12 @@ tempo with 8ths in threes, it may be 6/8 tracked at the 8th: halve the tempo and
 sheet music writes in quarters (e.g. "Jingle Bells" verse G E D C) fits in 2 tracked beats, the
 tracker is counting half notes (fast 4/4, cut time, stride): set `"meter": "4/4", "beat_ql": 2`.
 The tempo mark is then printed per quarter.
+**Slow pieces: the opposite slip.** On a slow hymn the tracker can lock onto the half note and
+mark nearly every beat a downbeat (Joy to the World, Selah, Dec 2026: beats 1.45 s apart, real quarter
+0.71 s, printed as 4/4 at ♩=42). Signs: the tune's dotted rhythms come out bent, and many quick notes
+just before a beat look like grace notes. Check the beat length against the tune (a hymn quarter is
+usually 0.5–0.9 s). Fix: split each beat at its midpoint, snapped to the strongest onset near it, then
+set downbeats every 2 or 4 quarters from a known one, and use the hymnal's meter (ANTIOCH: 2/4).
 
 ## 4. Build the score
 
@@ -270,8 +276,10 @@ Then fix it in piece.json, never by hand-editing output:
   (one note: slashed acciaccatura; several: 16th graces). verify.py then lists them as "dropped".
   Find them by comparing each notated chord's played onsets: a short note well ahead of the rest.
   Off-beat keys work too: `"5.4.5": ["G4"]` (bar 5, beat 4½). Joy to the World (Selah, Dec 2026) had
-  17 of these: a G→F♯ or F♯→E lead-in 0.15–0.2 s ahead of its note at every "prepare Him room", and
-  quick upward sweeps into a melody note. A sweep whose notes the pedal holds is still a grace group.
+  First rule out a wrong beat unit: in Joy to the World 17 such "lead-ins" turned out to be the tune's
+  own 16ths once the score was rebuilt on the real quarter beat (see the beat-unit check). Only a note
+  far shorter than a 16th at the real tempo is a grace note. A sweep whose notes the pedal holds is
+  still a grace group.
   Check `remove` hits the right note: it takes every same-pitch note within 0.08 s.
 - bar lines on the wrong beats (the tune's strong notes land on beat 3, or chords change mid-bar):
   the tracker's downbeats were off. Check bars of unusual length in `bar_times`. Only set
