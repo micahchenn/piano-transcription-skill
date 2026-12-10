@@ -264,6 +264,10 @@ Then fix it in piece.json, never by hand-editing output:
   A passage where the tracker locked onto a dotted lilt (stray triplets/16ths): `"downbeats_set"`.
   Tested Dec 2026 on "Draw Me Nearer" (Selah): 4 two-beat holds plus 1 ritardando; every stanza then
   started on beat 1.
+- a quick ornament printed as a chord (a crushed note or turn 0.1 s before its main note, short):
+  `"edits": {"remove": [[407.75, "D4"], [407.87, "C4"]]}` plus `"grace_notes": {"91.1": ["D4", "C4"]}`
+  (one note: slashed acciaccatura; several: 16th graces). verify.py then lists them as "dropped".
+  Find them by comparing each notated chord's played onsets: a short note well ahead of the rest.
 - bar lines on the wrong beats (the tune's strong notes land on beat 3, or chords change mid-bar):
   the tracker's downbeats were off. Check bars of unusual length in `bar_times`. Only set
   `"irregular_bars": true` if the music really changes bar length. To find a drift, list every

@@ -845,7 +845,8 @@ if cfg.get("chord_names"):
     _keep = []
     for o, f in chords:
         prev = _keep[-1] if _keep else None
-        if prev and any(abs(prev[0] - x) < 1e-6 for x in _named) and o - prev[0] < BPB and            f.split("/")[0][:2].rstrip("m7Mdasu+(1234569") == prev[1].split("/")[0][:2].rstrip("m7Mdasu+(1234569"):
+        # (never a symbol named by hand itself: A(add9) -> Am/D, E9/B -> E7sus4 share a root on purpose)
+        if prev and not any(abs(o - x) < 1e-6 for x in _named) and any(abs(prev[0] - x) < 1e-6 for x in _named) and o - prev[0] < BPB and            f.split("/")[0][:2].rstrip("m7Mdasu+(1234569") == prev[1].split("/")[0][:2].rstrip("m7Mdasu+(1234569"):
             continue
         _keep.append((o, f))
     chords = _keep
@@ -885,6 +886,20 @@ for _o, n_ in _evs:
     else: _close(_run); _run = []
 _close(_run)
 rms = list(pr.getElementsByClass("Measure")); lms = list(pl.getElementsByClass("Measure"))
+# grace notes: {"91.1": ["D4", "C4"]} puts these before the RH note on bar 91 beat 1 (a quick turn
+# played into a note: Draw Me Nearer bar 90-91, D4 C4 0.11 s apart before B3, which the 16th grid
+# printed as a D4+C4 chord). Remove the played notes with "edits" so they aren't also notated.
+for k_, ps_ in cfg.get("grace_notes", {}).items():
+    b_, bt_ = (k_.split(".") + ["1"])[:2]
+    m_ = rms[int(b_) - 1]; o_ = (float(bt_) - 1) * float(S)
+    cont = next((c for c in [m_] + list(m_.getElementsByClass(stream.Voice))
+                 if any(abs(float(n_.offset) - o_) < 1e-6 for n_ in c.notes)), None)
+    if cont is None: print("grace notes: no RH note at", k_); continue
+    for p_ in ps_:
+        g_ = note.Note(p_).getGrace()   # one crushed note: slashed 8th (acciaccatura); a group: 16ths
+        g_.duration.slash = len(ps_) == 1; g_.duration.type = "eighth" if len(ps_) == 1 else "16th"
+        cont.insert(o_, g_)
+    print("grace notes at", k_, ps_)
 for off, fig in chords:
     mi = bar_index(off); o = off - bar_start(mi)
     if mi < len(rms):
